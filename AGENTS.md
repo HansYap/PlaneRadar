@@ -57,4 +57,9 @@ Update the **Status** and **Decisions** sections at the end of every session.
   N29MT (a2f446), ~6000 ft, 110 kt, circling a ~3x6 km box over Johor/N. Singapore = REAL orbit
   (survey/patrol), not a glitch. Decision pending: hold out windows with any |turn| > 90 deg from
   training and use them as a free "known weird" test set (23 windows so far).
-- NEXT: requirements.txt + commit, then propose train_colab.ipynb schema.
+- 2026-11-29: `train_colab.ipynb` written (GRU autoencoder ~41k params, Drive path
+  `MyDrive/projects/radar/`, holds out |turn|>90 deg as weird test set, scaling + MSE baked into
+  ONNX). Hans filling 3 TODO cells (by-track split, train mean/std, threshold + report card) on
+  Colab T4 GPU to export `trajectory_ae.onnx` + `model_meta.json`.
+- NEXT: run `train_colab.ipynb` on Colab, download `trajectory_ae.onnx` + `model_meta.json`,
+  commit `requirements.txt` + notebook + model files, then propose `infer.py` schema.
