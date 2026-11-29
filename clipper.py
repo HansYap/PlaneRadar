@@ -16,7 +16,10 @@ HUD_URL = "http://127.0.0.1:8000"
 EXPORT_DIR = Path("exports")
 FONT_PATH = "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"
 POLL_SECONDS = 15
-MIN_SCORE_MULT = 2.5    # only auto-clip dramatic events: holding_loop OR score >= 2.5x threshold
+MIN_SCORE_MULT = 4.0    # only auto-clip dramatic events: >=330 deg loop OR score >= 4x threshold
+MIN_LOOP_DEG = 330.0
+MAX_PER_HOUR = 3        # rate limit: keeps laptop cool & yields ~1-3 top clips/day
+COOL_SECONDS = 30       # let CPU cool between clips
 MAX_CLIPS = 50          # disk cap: keep newest 50 MP4s (~150 MB max)
 
 LANDMARKS = [
@@ -45,8 +48,8 @@ def nearest_place(lat: float, lon: float) -> str:
 
 
 def is_clip_worthy(row: sqlite3.Row) -> bool:
-    """Filter out minor borderline blips so exports/ only holds scroll-stopping events."""
-    return row["reason"] == "holding_loop" or (row["score"] / row["threshold"]) >= MIN_SCORE_MULT
+    """Filter out minor turns/blips so exports/ only holds scroll-stopping events."""
+    return row["cum_turn_deg"] >= MIN_LOOP_DEG or (row["score"] / row["threshold"]) >= MIN_SCORE_MULT
 
 
 def escape_drawtext(s: str) -> str:
@@ -110,7 +113,7 @@ def record_clip(row: sqlite3.Row) -> Path:
             ":fontcolor=white:fontsize=30:x=(w-text_w)/2:y=182",
         ])
         cmd = [
-            "ffmpeg", "-y", "-loglevel", "error",
+            "ffmpeg", "-y", "-loglevel", "error", "-threads", "2",
             "-ss", f"{start_offset:.2f}", "-i", str(webm), "-t", "12",
             "-vf", vf, "-c:v", "libx264", "-preset", "fast", "-crf", "23",
             "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", str(out_mp4),
@@ -136,20 +139,24 @@ def main() -> None:
         record_clip(row)
         return
 
-    log.info("watching %s for unclipped anomalies (cap=%d clips)...", DB_PATH, MAX_CLIPS)
+    log.info("watching %s (max %d/hr, cap=%d clips)...", DB_PATH, MAX_PER_HOUR, MAX_CLIPS)
+    clip_times: list[float] = []
     try:
         while True:
-            rows = conn.execute("SELECT * FROM anomalies WHERE clipped = 0 ORDER BY id").fetchall()
+            rows = conn.execute("SELECT * FROM anomalies WHERE clipped = 0 ORDER BY score DESC").fetchall()
             for row in rows:
-                if not is_clip_worthy(row):
+                now = time.time()
+                clip_times = [t for t in clip_times if now - t < 3600]
+                if not is_clip_worthy(row) or len(clip_times) >= MAX_PER_HOUR:
                     conn.execute("UPDATE anomalies SET clipped = -1 WHERE id=?", (row["id"],))
                     conn.commit()
-                    log.info("skipped #%d (%s) below clip threshold", row["id"], row["callsign"] or row["entity_id"])
                     continue
                 try:
                     record_clip(row)
                     conn.execute("UPDATE anomalies SET clipped = 1 WHERE id=?", (row["id"],))
                     conn.commit()
+                    clip_times.append(time.time())
+                    time.sleep(COOL_SECONDS)        # let laptop cool between clips
                 except Exception as e:
                     log.warning("clip failed for #%d (is infer.py running on :8000?): %r", row["id"], e)
             time.sleep(POLL_SECONDS)

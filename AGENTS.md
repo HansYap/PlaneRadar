@@ -73,5 +73,9 @@ Update the **Status** and **Decisions** sections at the end of every session.
   ffmpeg drawbox/drawtext 2-line hook banner, trims to exact `__REPLAY_STARTED` offset for
   12s H.264 MP4s in `exports/`, clip filter: `holding_loop` or >=2.5x threshold, `MAX_CLIPS=50`
   disk cap, `--once <id>` test mode). All 6 core files now complete!
-- NEXT: install Playwright + Chromium, generate first test clip (`--once 1`), inspect MP4,
-  and commit everything cleanly to Git.
+- 2026-11-29: Tuned `clipper.py` to stay cool overnight: only clips >=330 deg loops or >=4x MSE,
+  `MAX_PER_HOUR=3` (picks highest score first, skips excess), `ffmpeg -threads 2`, `30s` cooldown.
+  Flushed old backlog. End-to-end 6-file v1 pipeline COMPLETE & VERIFIED!
+- NEXT (optional): commit remaining files, add a clean `README.md` for GitHub/interviews, push
+  to public GitHub, run all 3 scripts (`ingest.py`, `infer.py`, `clipper.py`) in `tmux` windows
+  for 5-7 days, then retrain on full week of data (~250k windows).
