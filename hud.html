@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>MY-AIRSPACE // ANOMALY RADAR</title>
+<link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="https://unpkg.com/deck.gl@9.0.35/dist.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body, #map { width: 100%; height: 100%; background: #070b12; overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #e2e8f0; }
+  .card {
+    position: absolute; bottom: 28px; left: 24px; z-index: 10; min-width: 280px;
+    background: rgba(8, 13, 23, 0.86); border: 1px solid rgba(255, 68, 68, 0.55);
+    border-left: 4px solid #ff3b30; border-radius: 6px; padding: 14px 16px;
+    backdrop-filter: blur(8px); box-shadow: 0 0 24px rgba(255, 59, 48, 0.22);
+    display: none;
+  }
+  .badge { font-size: 11px; letter-spacing: 0.14em; color: #ff5c5c; font-weight: 700; margin-bottom: 4px; }
+  .callsign { font-size: 26px; font-weight: 800; letter-spacing: 0.06em; color: #fff; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; margin-top: 10px; font-size: 12px; }
+  .k { color: #64748b; font-size: 10px; letter-spacing: 0.1em; }
+  .v { color: #f8fafc; font-size: 15px; font-weight: 700; }
+  .v.hot { color: #ff6b4a; }
+  .legend { display: flex; gap: 14px; margin-top: 12px; padding-top: 8px;
+    border-top: 1px solid rgba(148,163,184,0.18); font-size: 11px; color: #94a3b8; }
+  .dot { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 6px; }
+  .dot.act { background: #ff3b30; box-shadow: 0 0 8px #ff3b30; }
+  .dot.exp { border-top: 2px dashed #22d3ee; height: 0; }
+  .bar {
+    position: absolute; top: 16px; right: 16px; z-index: 10; width: 260px; max-height: 70vh;
+    overflow-y: auto; background: rgba(8, 13, 23, 0.84); border: 1px solid rgba(148,163,184,0.2);
+    border-radius: 6px; padding: 12px; backdrop-filter: blur(8px); font-size: 12px;
+  }
+  .bar h3 { font-size: 11px; letter-spacing: 0.14em; color: #94a3b8; margin-bottom: 8px; }
+  .item { padding: 8px; border-radius: 4px; cursor: pointer; border: 1px solid transparent; margin-bottom: 6px; }
+  .item:hover, .item.sel { background: rgba(255, 59, 48, 0.14); border-color: rgba(255, 59, 48, 0.45); }
+  .status { position: absolute; top: 16px; left: 24px; z-index: 10; font-size: 11px;
+    letter-spacing: 0.12em; color: #64748b; background: rgba(8,13,23,0.75);
+    padding: 6px 10px; border-radius: 4px; border: 1px solid rgba(148,163,184,0.15); }
+  .replay-mode .bar, .replay-mode .status { display: none; }
+  .replay-mode .card { bottom: 180px; left: 32px; right: 32px; padding: 18px 20px; }
+  .replay-mode .callsign { font-size: 36px; }
+  .replay-mode .v { font-size: 20px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div class="status" id="status">RADAR // LOADING...</div>
+<div class="bar" id="bar"><h3>RECENT ANOMALIES</h3><div id="list">None yet</div></div>
+<div class="card" id="card">
+  <div class="badge" id="c-reason">ANOMALY DETECTED</div>
+  <div class="callsign" id="c-callsign">---</div>
+  <div class="grid">
+    <div><div class="k">ALTITUDE</div><div class="v" id="c-alt">-</div></div>
+    <div><div class="k">SPEED</div><div class="v" id="c-spd">-</div></div>
+    <div><div class="k">5-MIN TURN</div><div class="v" id="c-turn">-</div></div>
+    <div><div class="k">AE SCORE</div><div class="v hot" id="c-score">-</div></div>
+  </div>
+  <div class="legend">
+    <span><i class="dot act"></i>ACTUAL</span>
+    <span><i class="dot exp"></i>EXPECTED (AI)</span>
+  </div>
+</div>
+
+<script>
+const params = new URLSearchParams(location.search);
+const REPLAY = params.get("replay") === "1";
+const FOCUS_ID = params.get("anomaly_id") ? Number(params.get("anomaly_id")) : null;
+if (REPLAY) document.body.classList.add("replay-mode");
+
+const map = new maplibregl.Map({
+  container: "map",
+  style: "https://basemaps.cartocdn.com/gl/dark-matter-nolabels-gl-style/style.json",
+  center: [101.63, 3.11],
+  zoom: 7.4,
+  attributionControl: false,
+});
+
+const overlay = new deck.MapboxOverlay({ interleaved: false, layers: [] });
+map.addControl(overlay);
+
+let state = { traffic: [], anomalies: [] };
+let selected = null;
+let ready = false;
+
+const toLonLat = pts => pts.map(([lat, lon]) => [lon, lat]);
+const lineGeo = coords => ({ type: "Feature", geometry: { type: "LineString", coordinates: coords } });
+const ptGeo = coord => ({ type: "Feature", geometry: { type: "Point", coordinates: coord } });
+
+function initSources() {
+  map.addSource("expected", { type: "geojson", data: lineGeo([]) });
+  map.addSource("actual",   { type: "geojson", data: lineGeo([]) });
+  map.addSource("head",     { type: "geojson", data: ptGeo([101.63, 3.11]) });
+
+  // Dashed cyan predicted normal path
+  map.addLayer({ id: "expected-line", type: "line", source: "expected",
+    paint: { "line-color": "#22d3ee", "line-width": 2.5, "line-opacity": 0.9, "line-dasharray": [3, 3] } });
+  // Glowing neon red/amber actual path (outer glow + bright core)
+  map.addLayer({ id: "actual-glow", type: "line", source: "actual",
+    paint: { "line-color": "#ff3b30", "line-width": 10, "line-opacity": 0.28, "line-blur": 6 } });
+  map.addLayer({ id: "actual-core", type: "line", source: "actual",
+    paint: { "line-color": "#ff5e3a", "line-width": 3.5, "line-opacity": 1.0 } });
+  // Bright aircraft head marker
+  map.addLayer({ id: "head-glow", type: "circle", source: "head",
+    paint: { "circle-radius": 12, "circle-color": "#ff3b30", "circle-opacity": 0.3 } });
+  map.addLayer({ id: "head-dot", type: "circle", source: "head",
+    paint: { "circle-radius": 5, "circle-color": "#ffffff", "circle-stroke-width": 2.5, "circle-stroke-color": "#ff3b30" } });
+  ready = true;
+}
+
+function renderTraffic() {
+  overlay.setProps({
+    layers: [
+      new deck.ScatterplotLayer({
+        id: "normal-traffic",
+        data: state.traffic,
+        getPosition: d => [d.lon, d.lat],
+        getRadius: 2400,
+        radiusMinPixels: 2.5,
+        radiusMaxPixels: 5,
+        getFillColor: [148, 163, 184, 38],   // 15% opacity muted slate
+      }),
+    ],
+  });
+}
+
+function showCard(a) {
+  const card = document.getElementById("card");
+  if (!a) { card.style.display = "none"; return; }
+  card.style.display = "block";
+  const mult = (a.score / a.threshold).toFixed(1);
+  document.getElementById("c-reason").textContent = a.reason === "holding_loop"
+    ? "ANOMALY // HOLDING LOOP" : "ANOMALY // TRAJECTORY DEVIATION";
+  document.getElementById("c-callsign").textContent = a.callsign || a.entity_id.toUpperCase();
+  document.getElementById("c-alt").textContent = a.alt_ft != null ? `${Math.round(a.alt_ft).toLocaleString()} ft` : "N/A";
+  document.getElementById("c-spd").textContent = a.speed_kt != null ? `${Math.round(a.speed_kt)} kt` : "N/A";
+  document.getElementById("c-turn").textContent = `${Math.round(a.cum_turn_deg)}°`;
+  document.getElementById("c-score").textContent = `${mult}× (${a.score.toFixed(2)})`;
+}
+
+function drawAnomaly(a, frac = 1.0) {
+  if (!ready || !a) return;
+  const act = toLonLat(a.actual_path);
+  const exp = toLonLat(a.expected_path);
+  const k = Math.max(2, Math.round(act.length * frac));
+  map.getSource("expected").setData(lineGeo(exp));
+  map.getSource("actual").setData(lineGeo(act.slice(0, k)));
+  map.getSource("head").setData(ptGeo(act[k - 1]));
+  showCard(a);
+}
+
+function selectAnomaly(a, fly = true) {
+  selected = a;
+  drawAnomaly(a, 1.0);
+  if (fly && a) map.flyTo({ center: [a.lon, a.lat], zoom: 9.8, duration: 900 });
+  renderList();
+}
+
+function renderList() {
+  const el = document.getElementById("list");
+  if (!state.anomalies.length) { el.textContent = "None logged yet"; return; }
+  el.innerHTML = "";
+  for (const a of state.anomalies) {
+    const div = document.createElement("div");
+    div.className = "item" + (selected && selected.id === a.id ? " sel" : "");
+    const mult = (a.score / a.threshold).toFixed(1);
+    div.innerHTML = `<strong>${a.callsign || a.entity_id}</strong> · <span style="color:#ff6b4a">${mult}×</span><br>
+      <span style="color:#64748b">${a.reason} · ${Math.round(a.cum_turn_deg)}°</span>`;
+    div.onclick = () => selectAnomaly(a, true);
+    el.appendChild(div);
+  }
+}
+
+function startReplay(a) {
+  const act = toLonLat(a.actual_path);
+  const mid = act[Math.floor(act.length / 2)];
+  map.jumpTo({ center: mid, zoom: 11.2 });       // Frame 1: tight zoom, mid-action
+  drawAnomaly(a, 0.25);
+  let started = false;
+  function begin() {
+    if (started) return;
+    started = true;
+    window.__REPLAY_STARTED = true;
+    const DURATION = 12000;
+    const t0 = performance.now();
+    function frame(now) {
+      const u = Math.min(1, (now - t0) / DURATION);
+      drawAnomaly(a, 0.25 + 0.75 * u);           // already moving at 25% on frame 1
+      map.jumpTo({ center: mid, zoom: 11.2 - 2.4 * u }); // slow zoom-out to reveal context
+      if (u < 1) requestAnimationFrame(frame);
+      else window.__REPLAY_DONE = true;
+    }
+    requestAnimationFrame(frame);
+  }
+  map.once("idle", begin);
+  setTimeout(begin, 3000);                       // fallback if a basemap tile is slow
+}
+
+async function poll() {
+  const q = FOCUS_ID ? `?anomaly_id=${FOCUS_ID}` : "";
+  const resp = await fetch("/api/state" + q);
+  state = await resp.json();
+  document.getElementById("status").textContent =
+    `RADAR // ${state.traffic.length} LIVE AIRCRAFT · ${state.anomalies.length} ANOMALIES`;
+  renderTraffic();
+  renderList();
+  if (REPLAY && state.anomalies.length && !selected) {
+    selected = state.anomalies[0];
+    startReplay(selected);
+  } else if (!selected && state.anomalies.length) {
+    selectAnomaly(state.anomalies[0], true);
+  }
+}
+
+map.on("load", () => {
+  initSources();
+  poll();
+  if (!REPLAY) setInterval(poll, 5000);
+});
+</script>
+</body>
+</html>

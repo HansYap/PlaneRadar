@@ -2,13 +2,16 @@
 import json
 import logging
 import sqlite3
+import threading
 import time
 from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 import onnxruntime as ort
 
-from features import STEP_S, WINDOW, to_features
+from features import STEP_S, WINDOW, resample, split_tracks, to_features
 
 DB_PATH = "radar.db"
 MODEL_PATH = "trajectory_ae.onnx"
@@ -42,6 +45,10 @@ CREATE TABLE IF NOT EXISTS anomalies (
 LATEST_SQL = """
 SELECT entity_id, MAX(ts), lat, lon, alt_ft, speed_kt, heading_deg, callsign
 FROM positions WHERE type = 'aircraft' AND ts > ? GROUP BY entity_id"""
+
+RECENT_SQL = """
+SELECT entity_id, ts, lat, lon, alt_ft, speed_kt, heading_deg, callsign
+FROM positions WHERE type = 'aircraft' AND ts > ? ORDER BY ts"""
 
 INSERT_SQL = """
 INSERT INTO anomalies (detected_ts, entity_id, callsign, score, threshold, cum_turn_deg,
@@ -78,7 +85,7 @@ def should_flag(score: float, threshold: float, cum_turn: float,
         return None
     
     if cum_turn > TURN_LIMIT:
-        return 'holding loop'
+        return "holding_loop"
 
     if score > threshold:
         return 'ae_anomaly'
@@ -89,35 +96,44 @@ def open_db(path: str = DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(SCHEMA)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_positions_ts ON positions(ts)")
     return conn
 
 
 def run(conn: sqlite3.Connection, sess: ort.InferenceSession, threshold: float) -> None:
-    buffers: dict[str, deque] = {}     # eid -> deque(maxlen=21) of [lat, lon, alt, speed, hdg]
-    last_seen: dict[str, float] = {}   # eid -> latest ping ts
+    buffers: dict[str, deque] = {}     # eid -> deque(maxlen=120) of [ts, lat, lon, alt, spd, hdg]
+    last_seen: dict[str, float] = {}   # eid -> wall-clock last seen (for eviction)
+    last_ts: dict[str, int] = {}       # eid -> latest ingested ping ts (avoids duplicates)
     callsigns: dict[str, str | None] = {}
     last_alert: dict[str, float] = {}  # eid -> last anomaly ts (for cooldown)
-    since_ts = int(time.time()) - STEP_S
+    lookback = 360                     # warm up with last 6 min on first tick -> ready immediately
 
     while True:
         t0 = time.monotonic()
         now = time.time()
-        rows = conn.execute(LATEST_SQL, (since_ts,)).fetchall()
+        rows = conn.execute(RECENT_SQL, (int(now) - lookback,)).fetchall()
+        lookback = 90                  # afterwards look back 90s so delayed seen_pos pings aren't missed
         for eid, ts, lat, lon, alt, spd, hdg, cs in rows:
-            since_ts = max(since_ts, ts)
-            if None in (lat, lon, alt, spd, hdg):
+            if ts <= last_ts.get(eid, 0):
                 continue
             if eid not in buffers:
-                buffers[eid] = deque(maxlen=WINDOW + 1)
-            buffers[eid].append((lat, lon, alt, spd, hdg))
+                buffers[eid] = deque(maxlen=120)
+            buffers[eid].append((ts, lat, lon, alt, spd, hdg))
+            last_ts[eid] = ts
             last_seen[eid] = now
-            callsigns[eid] = cs
+            if cs:
+                callsigns[eid] = cs
         evict_stale(buffers, last_seen, now)
 
         ready_ids, batch, grids = [], [], []
         for eid, buf in buffers.items():
-            if len(buf) == WINDOW + 1:
-                g = np.array(buf, dtype=np.float64)
+            if len(buf) < 2:
+                continue
+            # exact same track-split + 15s resampling as features.py -> zero train/serve skew
+            track = split_tracks(np.array(buf, dtype=float))[-1]
+            grid = resample(track)
+            if grid is not None and len(grid) >= WINDOW + 1:
+                g = grid[-(WINDOW + 1):]
                 if (g[:, 2] > 0).all():             # airborne only, matches features.py
                     ready_ids.append(eid)
                     grids.append(g)
@@ -130,7 +146,7 @@ def run(conn: sqlite3.Connection, sess: ort.InferenceSession, threshold: float) 
             recons, scores = sess.run(["recon", "score"], {"x": X})
             ms = (time.monotonic() - t_inf) * 1000
             for eid, g, feats, recon, sc in zip(ready_ids, grids, batch, recons, scores):
-                cum_turn = float(abs(feats[:, 4].sum()))
+                cum_turn = float(np.abs(feats[:, 4]).sum())
                 reason = should_flag(float(sc), threshold, cum_turn, last_alert.get(eid), now)
                 if reason:
                     actual = [[round(float(a), 5), round(float(b), 5)] for a, b in g[:, :2]]
@@ -148,10 +164,52 @@ def run(conn: sqlite3.Connection, sess: ort.InferenceSession, threshold: float) 
         time.sleep(max(0.0, STEP_S - (time.monotonic() - t0)))
 
 
+def start_hud_server(port: int = 8000) -> None:
+    """Serve hud.html + read-only /api/state on localhost so no 7th file is needed."""
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            if u.path in ("/", "/hud.html"):
+                body, ctype = open("hud.html", "rb").read(), "text/html; charset=utf-8"
+            elif u.path == "/api/state":
+                qs = parse_qs(u.query)
+                c = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+                c.row_factory = sqlite3.Row
+                t_rows = c.execute(LATEST_SQL, (int(time.time()) - 90,)).fetchall()
+                traffic = [dict(r) for r in t_rows]
+                if "anomaly_id" in qs:
+                    a_rows = c.execute("SELECT * FROM anomalies WHERE id=?", (int(qs["anomaly_id"][0]),)).fetchall()
+                else:
+                    a_rows = c.execute("SELECT * FROM anomalies ORDER BY id DESC LIMIT 25").fetchall()
+                c.close()
+                anoms = []
+                for r in a_rows:
+                    d = dict(r)
+                    d["actual_path"] = json.loads(d["actual_path"])
+                    d["expected_path"] = json.loads(d["expected_path"])
+                    anoms.append(d)
+                body = json.dumps({"traffic": traffic, "anomalies": anoms}).encode()
+                ctype = "application/json"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("HUD server at http://localhost:%d/", port)
+
+
 def main() -> None:
     threshold = json.load(open(META_PATH))["threshold"]
     sess = ort.InferenceSession(MODEL_PATH, providers=["CPUExecutionProvider"])
     conn = open_db()
+    start_hud_server()
     log.info("loaded %s (threshold=%.4f)", MODEL_PATH, threshold)
     try:
         run(conn, sess, threshold)

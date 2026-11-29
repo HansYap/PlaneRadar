@@ -60,7 +60,18 @@ Update the **Status** and **Decisions** sections at the end of every session.
 - 2026-11-29: `train_colab.ipynb` run on Colab T4. Results: threshold=0.6651, test_fpr=1.87%,
   weird_recall=100% (23/23), normal median 0.055 vs weird median 9.49 (172x), max |onnx-torch|
   1.34e-7. Downloaded `trajectory_ae.onnx` + `trajectory_ae.onnx.data` + `model_meta.json`.
-- 2026-11-29: `infer.py` written (15s tick, `deque(maxlen=21)` bounded ring buffers, 180s stale
-  eviction, 300s cooldown, `anomalies` table in `radar.db`). Hans filling 3 TODOs: `evict_stale`,
-  `rebuild_expected`, `should_flag`.
-- NEXT: Hans tests `infer.py` + commits, then propose `hud.html` schema.
+- 2026-11-29: `infer.py` completed (all 3 TODOs passed), plus tiny stdlib HTTP server thread
+  on `localhost:8000` (`/` -> `hud.html`, `/api/state` -> live traffic + anomalies).
+- 2026-11-29: `hud.html` written (MapLibre GL JS + Deck.gl CDN, dark-matter-nolabels, 15%
+  opacity normal traffic, neon red actual vs dashed cyan expected, corner telemetry card,
+  live mode + `?anomaly_id=N&replay=1` 12s animated zoom-out mode).
+- 2026-11-29: Fixed train/serve skew in `infer.py` (now buffers raw pings in `deque(maxlen=120)`,
+  reuses `split_tracks()` + `resample()` from `features.py`, 6-min warmup on start, `idx_positions_ts`
+  index, and `np.abs(turn).sum()` so figure-8s don't cancel out). Cleared old gap-bug rows from
+  `anomalies`.
+- 2026-11-29: `clipper.py` written (Playwright headless 1080x1920 + SwiftShader WebGL +
+  ffmpeg drawbox/drawtext 2-line hook banner, trims to exact `__REPLAY_STARTED` offset for
+  12s H.264 MP4s in `exports/`, clip filter: `holding_loop` or >=2.5x threshold, `MAX_CLIPS=50`
+  disk cap, `--once <id>` test mode). All 6 core files now complete!
+- NEXT: install Playwright + Chromium, generate first test clip (`--once 1`), inspect MP4,
+  and commit everything cleanly to Git.

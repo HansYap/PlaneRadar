@@ -3,3 +3,4 @@ __pycache__/
 radar.db*
 sample.json
 windows.npz
+exports/
