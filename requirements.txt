@@ -1,3 +1,4 @@
 httpx 
 websockets
 numpy
+onnxruntime
