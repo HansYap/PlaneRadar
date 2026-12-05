@@ -53,7 +53,6 @@ def resample(track: np.ndarray) -> np.ndarray | None:
 
 def wrap_angle(d: np.ndarray) -> np.ndarray:
     """Wrap heading differences into [-180, 180). 350 -> 10 is +20, not -340."""
-    # TODO(you): 1 line. Hint: shift by +180, take % 360, shift back by -180.
     return (d + 180) % 360 - 180
 
 
