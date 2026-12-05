@@ -4,6 +4,8 @@ A local, zero-cloud-cost (**RM0**) real-time trajectory anomaly detection pipeli
 
 It ingests live ADS-B aircraft telemetry into SQLite, detects abnormal flight maneuvers (holding loops, sharp orbits, trajectory deviations) in **< 5 ms on CPU** using a compact 41k-parameter GRU autoencoder exported to ONNX, visualizes **Actual vs. AI-Expected** paths on a dark-mode tactical radar HUD, and automatically records 12-second **9:16 vertical MP4 clips** when major anomalies trigger.
 
+<img width="1886" height="956" alt="swash-2026-12-05_19:02:52" src="https://github.com/user-attachments/assets/4a7b10df-ea00-4fe1-b46b-4d3bf0b4dcec" />
+
 ---
 
 ## Architecture
